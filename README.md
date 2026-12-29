@@ -78,8 +78,8 @@ AppStore/Previews/en-US/preview-IPHONE_67.mp4    the name must contain the displ
 - App Store Connect is made to match these folders: what is not here is deleted
   there. A folder that is missing or empty is skipped, and nothing is deleted.
 - Only changes are sent.
-- A version must be open for editing, and the language must already exist on it.
-  Otherwise they are skipped.
+- A version must be open for editing, not waiting for review, and the language must
+  already exist on it. Otherwise they are skipped.
 - Videos must be 15 to 30 seconds. `IPHONE_67` is the 6.9" display, 886 x 1920.
 
 ## Change it

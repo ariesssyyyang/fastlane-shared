@@ -106,6 +106,10 @@ def sync_app_store_images(api_key)
   app = Spaceship::ConnectAPI::App.find(shipping_ids.first)
   version = app&.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::IOS)
   return UI.important("No App Store version is open for editing, skipping screenshots and videos") unless version
+  # Spaceship counts this as editable, but what was submitted must stay as it is.
+  if version.app_store_state == Spaceship::ConnectAPI::AppStoreVersion::AppStoreState::WAITING_FOR_REVIEW
+    return UI.important("#{version.version_string} is waiting for review, skipping screenshots and videos")
+  end
 
   localizations = version.get_app_store_version_localizations
   sync_app_store_screenshots(api_key, localizations)

@@ -60,7 +60,7 @@ Fork it rather than import it: `main` changes whenever my apps need it to.
 
 | Command | What it does |
 |---|---|
-| `bundle exec fastlane signing` | Install certificates and profiles. `upsert:true` creates missing ones, `regenerate:true` replaces them |
+| `bundle exec fastlane signing` | Install certificates and profiles. `upsert:true` creates missing ones and adds new devices, `regenerate:true` replaces them |
 | `bundle exec fastlane next_build` | Say which build number the next upload gets |
 | `bundle exec fastlane beta` | Build and upload to TestFlight (iOS). `upload:false` stops after the export, `screenshots:false` leaves the App Store images alone |
 | `bundle exec fastlane screenshots` | Upload only the App Store screenshots and videos |

@@ -219,8 +219,11 @@ lane :signing do |options|
 
   app_platforms.each do |platform|
     { "development" => development_ids, "appstore" => shipping_ids }.each do |type, ids|
+      # With upsert, also renew development profiles that miss a device added
+      # to the account since. App Store profiles have no devices.
       match(**MATCH_STORAGE, api_key: api_key, platform: platform, type: type,
-            app_identifier: ids, readonly: readonly, force: regenerate)
+            app_identifier: ids, readonly: readonly, force: regenerate,
+            force_for_new_devices: upsert && type == "development")
     end
   end
 end

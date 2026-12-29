@@ -1,0 +1,315 @@
+# Signing, TestFlight and App Store image lanes shared by every app.
+#
+# Each app's own Fastfile sets APP, then imports this file with
+# `import_from_git`, so every run uses the newest version. See README.md.
+#
+# This file is evaluated from a temporary clone: `__dir__` is NOT the app's
+# folder. Lanes run from the app's `fastlane/` folder, so use "../" for its root.
+#
+# Never use `cert` or `sigh` next to match: they create duplicate certificates,
+# and Apple caps those per account.
+#
+# App IDs, capabilities and iCloud containers are created BY HAND in the
+# Developer Portal. An iCloud container can never be deleted, so a mistake in a
+# script would be permanent.
+
+opt_out_usage
+default_platform(:ios)
+
+unknown_keys = APP.keys - %i[name bundle_id certificates platforms embedded preview_still]
+UI.user_error!("Unknown keys in APP: #{unknown_keys.join(', ')}") if unknown_keys.any?
+missing_keys = %i[name bundle_id certificates] - APP.keys
+UI.user_error!("Missing keys in APP: #{missing_keys.join(', ')}") if missing_keys.any?
+
+# From `team_id(...)` in the app's Appfile.
+TEAM_ID = CredentialsManager::AppfileConfig.try_fetch_value(:team_id) ||
+          UI.user_error!("Add team_id(\"...\") to the app's fastlane/Appfile")
+
+# One repo and branch for all apps. Certificates belong to the account and are
+# capped, so every app reuses the same ones and only adds its own profiles.
+MATCH_STORAGE = {
+  storage_mode: "git",
+  git_url: APP.fetch(:certificates),
+  git_branch: "main",
+  team_id: TEAM_ID
+}.freeze
+
+def app_platforms
+  APP.fetch(:platforms, %w[ios])
+end
+
+# The app itself comes first, then what ships inside it (a watch app, a widget).
+def bundle_ids(main_id)
+  [main_id] + APP.fetch(:embedded, []).map { |suffix| "#{main_id}.#{suffix}" }
+end
+
+# Only these are ever uploaded. The `.dev` ids keep test data apart from real
+# data, so they never get an App Store profile.
+def shipping_ids
+  bundle_ids(APP.fetch(:bundle_id))
+end
+
+def development_ids
+  shipping_ids + bundle_ids("#{APP.fetch(:bundle_id)}.dev")
+end
+
+# Locally the key is a .p8 file (ASC_KEY_FILEPATH, exported in ~/.zshrc). CI has
+# no such file, so it passes the key itself as base64 in ASC_KEY_CONTENT.
+def asc_key
+  key_source =
+    if ENV["ASC_KEY_CONTENT"]
+      { key_content: ENV["ASC_KEY_CONTENT"], is_key_content_base64: true }
+    else
+      { key_filepath: File.expand_path(ENV.fetch("ASC_KEY_FILEPATH")) }
+    end
+
+  app_store_connect_api_key(
+    key_id: ENV.fetch("ASC_KEY_ID"),
+    issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+    **key_source
+  )
+end
+
+# The version is set in project.yml; XcodeGen copies it into the project.
+def marketing_version
+  version = YAML.load_file("../project.yml").dig("settings", "base", "MARKETING_VERSION").to_s
+  UI.user_error!("No MARKETING_VERSION in project.yml: '#{version}'") unless version.match?(/\A\d+(\.\d+)*\z/)
+  version
+end
+
+# One above the highest build of THIS version on TestFlight, so every new version
+# starts at 1. Without `version:` it would count on from the previous version.
+def next_build_number(api_key)
+  latest_testflight_build_number(
+    api_key: api_key,
+    app_identifier: shipping_ids.first,
+    version: marketing_version,
+    initial_build_number: 0
+  ) + 1
+end
+
+# App Store images live in the app's repo, one folder per App Store language:
+#   AppStore/Screenshots/en-US/*.png    shown in name order
+#   AppStore/Previews/en-US/*.mp4       the name must contain the display type, e.g. IPHONE_67
+def app_store_folder(name)
+  File.expand_path("../AppStore/#{name}")
+end
+
+# Languages that have files of these types in `folder`.
+def languages_in(folder, extensions)
+  Dir.glob("#{folder}/*/*.{#{extensions}}", File::FNM_CASEFOLD).map { |file| File.basename(File.dirname(file)) }.uniq.sort
+end
+
+# Uploads whatever is in AppStore/. Does nothing when there is nothing to send or
+# nowhere to put it.
+def sync_app_store_images(api_key)
+  app = Spaceship::ConnectAPI::App.find(shipping_ids.first)
+  version = app&.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::IOS)
+  return UI.important("No App Store version is open for editing, skipping screenshots and videos") unless version
+
+  localizations = version.get_app_store_version_localizations
+  sync_app_store_screenshots(api_key, localizations)
+  sync_app_store_previews(localizations)
+end
+
+# Makes the App Store screenshots match AppStore/Screenshots, sending only the ones
+# that changed.
+def sync_app_store_screenshots(api_key, localizations)
+  folder = app_store_folder("Screenshots")
+  local = languages_in(folder, "png,jpg,jpeg")
+  return UI.message("No screenshots in #{folder}, skipping them") if local.empty?
+
+  # deliver would add a missing language by itself, and its empty page would then
+  # block App Review. Adding a language stays a decision made by hand.
+  enabled = localizations.map(&:locale)
+  missing = local - enabled
+  UI.important("Skipping screenshots for #{missing.join(', ')}: add the language in App Store Connect first") if missing.any?
+  languages = local & enabled
+  return if languages.empty?
+
+  Dir.mktmpdir do |chosen|
+    languages.each { |language| FileUtils.cp_r(File.join(folder, language), chosen) }
+    # fastlane still calls syncing a beta feature and wants this acknowledged.
+    ENV["FASTLANE_ENABLE_BETA_DELIVER_SYNC_SCREENSHOTS"] = "1"
+    upload_to_app_store(
+      api_key: api_key,
+      app_identifier: shipping_ids.first,
+      platform: "ios",
+      screenshots_path: chosen,
+      sync_screenshots: true,
+      skip_binary_upload: true,
+      skip_metadata: true,
+      skip_app_version_update: true,
+      run_precheck_before_submit: false,
+      force: true # no HTML preview to confirm
+    )
+  end
+  UI.success("App Store screenshots are up to date: #{languages.join(', ')}")
+end
+
+# Replaces the App Store videos when they differ from AppStore/Previews, then picks
+# the still. Not done with deliver: it sets the still before Apple is done processing,
+# which fails.
+def sync_app_store_previews(localizations)
+  folder = app_store_folder("Previews")
+  local = languages_in(folder, "mp4,mov,m4v")
+  return UI.message("No preview videos in #{folder}, skipping them") if local.empty?
+
+  localizations.select { |localization| local.include?(localization.locale) }.each do |localization|
+    files = Dir.glob("#{folder}/#{localization.locale}/*.{mp4,mov,m4v}", File::FNM_CASEFOLD).sort
+    live = app_store_previews(localization)
+    if live.map(&:source_file_checksum).compact.sort != files.map { |file| Digest::MD5.file(file).hexdigest }.sort
+      # Check every name first, so a mistake does not leave the page without a video.
+      files.each { |file| preview_type(file) }
+      live.each(&:delete!)
+      files.each { |file| upload_preview(localization, file) }
+    end
+    app_store_previews(localization).each { |preview| set_still(preview) }
+    UI.success("App Store preview videos are up to date: #{localization.locale}")
+  end
+end
+
+def app_store_previews(localization)
+  localization.get_app_preview_sets.flat_map { |set| set.app_previews || [] }
+end
+
+def preview_type(file)
+  Spaceship::ConnectAPI::AppPreviewSet.preview_type_from_filename(File.basename(file)) ||
+    UI.user_error!("#{File.basename(file)} needs a display type in its name, e.g. IPHONE_67")
+end
+
+def upload_preview(localization, file)
+  type = preview_type(file)
+  UI.message("Uploading #{File.basename(file)} (#{localization.locale})...")
+  set = localization.get_app_preview_sets.find { |existing| existing.preview_type == type } ||
+        localization.create_app_preview_set(attributes: { previewType: type })
+  set.upload_preview(path: file, wait_for_processing: false)
+end
+
+# Apple needs a minute or more to process a new video, and refuses a still until then.
+def set_still(preview)
+  still = APP[:preview_still]
+  return if still.nil? || preview.preview_frame_time_code == still
+
+  40.times do
+    break if preview.complete?
+
+    UI.user_error!("Apple rejected #{preview.file_name}: #{preview.asset_delivery_state}") if preview.asset_delivery_state&.fetch("state") == "FAILED"
+    UI.message("Waiting for Apple to process #{preview.file_name}...")
+    sleep(15)
+    preview = Spaceship::ConnectAPI::AppPreview.get(app_preview_id: preview.id)
+  end
+  preview.update(attributes: { preview_frame_time_code: still })
+end
+
+desc "Install certificates and profiles; upsert:true creates missing ones, regenerate:true replaces existing ones"
+lane :signing do |options|
+  # Options arrive as strings, so "false" would be truthy. Compare explicitly.
+  upsert = options[:upsert].to_s == "true"
+
+  # Needed after changing an App ID's capabilities: Apple marks the profiles
+  # invalid, but match would keep installing its old copies. Certificates are
+  # reused, so this cannot run into Apple's cap.
+  regenerate = options[:regenerate].to_s == "true"
+
+  # Read-only by default: a missing profile fails loudly instead of quietly
+  # creating a certificate.
+  readonly = !(upsert || regenerate)
+  api_key = asc_key
+
+  app_platforms.each do |platform|
+    { "development" => development_ids, "appstore" => shipping_ids }.each do |type, ids|
+      match(**MATCH_STORAGE, api_key: api_key, platform: platform, type: type,
+            app_identifier: ids, readonly: readonly, force: regenerate)
+    end
+  end
+end
+
+desc "Say which build number the next upload of this version gets (changes nothing)"
+lane :next_build do
+  number = next_build_number(asc_key)
+  UI.success("Next upload: #{marketing_version} (#{number})")
+end
+
+desc "Archive a Release build and upload it to TestFlight (upload:false stops after export, screenshots:false leaves the App Store images alone)"
+lane :beta do |options|
+  UI.user_error!("beta only builds iOS apps") unless app_platforms.include?("ios")
+  upload = options[:upload].to_s != "false"
+
+  # On CI, a temporary keychain for the certificate. Does nothing on a Mac.
+  setup_ci
+
+  api_key = asc_key
+
+  # Install (never create) the App Store profiles and certificate.
+  match(**MATCH_STORAGE, api_key: api_key, platform: "ios", type: "appstore",
+        app_identifier: shipping_ids, readonly: true)
+
+  version = marketing_version
+  # A build that stays here needs no unique number, and skipping the lookup lets
+  # it run before the app exists in App Store Connect.
+  build_number = upload ? next_build_number(api_key) : 1
+
+  # The build number is a build setting, not written into the project: XcodeGen
+  # would undo that. The team normally comes from the gitignored
+  # Signing.local.xcconfig, which CI does not have.
+  build_app(
+    project: "#{APP.fetch(:name)}.xcodeproj",
+    scheme: APP.fetch(:name),
+    configuration: "Release",
+    export_method: "app-store",
+    output_directory: "build",
+    clean: true,
+    xcargs: "CURRENT_PROJECT_VERSION=#{build_number} DEVELOPMENT_TEAM=#{TEAM_ID}",
+    export_options: {
+      provisioningProfiles: shipping_ids.to_h { |id| [id, "match AppStore #{id}"] }
+    }
+  )
+
+  unless upload
+    UI.important("upload:false: built #{lane_context[SharedValues::IPA_OUTPUT_PATH]}, not uploaded")
+    next
+  end
+
+  # Returns once Apple has the build; TestFlight emails when it is ready.
+  # Submitting for review stays a manual step in App Store Connect.
+  upload_to_testflight(api_key: api_key, skip_waiting_for_build_processing: true, skip_submission: true)
+
+  # On GitHub Actions, later steps tag the commit build/<version>-<build>.
+  if ENV["GITHUB_OUTPUT"]
+    File.write(ENV["GITHUB_OUTPUT"], "version=#{version}\nbuild=#{build_number}\n", mode: "a")
+  end
+
+  next if options[:screenshots].to_s == "false"
+
+  # The build is already out, so a problem here is only a warning.
+  begin
+    sync_app_store_images(api_key)
+  rescue StandardError => e
+    UI.error("The build is on TestFlight, but the screenshots or videos failed: #{e.message}")
+    UI.important("Try again with: bundle exec fastlane screenshots")
+  end
+end
+
+if app_platforms.include?("ios")
+  desc "Make the App Store screenshots and videos match AppStore/, without a new build"
+  lane :screenshots do
+    sync_app_store_images(asc_key)
+  end
+end
+
+if app_platforms.include?("macos")
+  desc "Register this Mac so macOS development profiles include it"
+  lane :register_this_mac do
+    # system_profiler logs to stderr, and sh captures both streams.
+    udid = sh("system_profiler SPHardwareDataType 2>/dev/null | awk '/Provisioning UDID/ {print $3; exit}'", log: false).strip
+    name = sh("scutil --get ComputerName 2>/dev/null", log: false).strip
+
+    # Fail here: Apple's own error is far less clear.
+    unless udid.match?(/\A[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}\z|\A[0-9A-Fa-f]{40}\z/)
+      UI.user_error!("Unexpected Provisioning UDID: #{udid.inspect}")
+    end
+
+    register_devices(api_key: asc_key, team_id: TEAM_ID, platform: "mac", devices: { name => udid })
+  end
+end

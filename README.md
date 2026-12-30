@@ -23,6 +23,9 @@ What the lanes take care of:
   by then, so it is only a warning.
 - **A mistyped option stops the run**, instead of being ignored.
 
+`beta` also runs on GitHub Actions.
+[testflight-bot](https://github.com/ariesssyyyang/testflight-bot) starts it from Slack.
+
 ## Use it in an app
 
 `fastlane/Fastfile` holds only what is specific to the app:

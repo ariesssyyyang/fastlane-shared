@@ -1,4 +1,4 @@
-# Signing, TestFlight and App Store image lanes shared by every app.
+# Signing, TestFlight, App Store image and release note lanes shared by every app.
 #
 # Each app's own Fastfile sets APP, then imports this file with
 # `import_from_git`, so every run uses the newest version. See README.md.
@@ -100,16 +100,30 @@ def languages_in(folder, extensions)
   Dir.glob("#{folder}/*/*.{#{extensions}}", File::FNM_CASEFOLD).map { |file| File.basename(File.dirname(file)) }.uniq.sort
 end
 
+def app_store_app
+  Spaceship::ConnectAPI::App.find(shipping_ids.first)
+end
+
+# The App Store version that can be changed now, or nil after saying why `what` is skipped.
+def editable_version(app, what)
+  version = app&.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::IOS)
+  unless version
+    UI.important("No App Store version is open for editing, skipping #{what}")
+    return
+  end
+  # Spaceship counts this as editable, but what was submitted must stay as it is.
+  if version.app_store_state == Spaceship::ConnectAPI::AppStoreVersion::AppStoreState::WAITING_FOR_REVIEW
+    UI.important("#{version.version_string} is waiting for review, skipping #{what}")
+    return
+  end
+  version
+end
+
 # Uploads whatever is in AppStore/. Does nothing when there is nothing to send or
 # nowhere to put it.
 def sync_app_store_images(api_key)
-  app = Spaceship::ConnectAPI::App.find(shipping_ids.first)
-  version = app&.get_edit_app_store_version(platform: Spaceship::ConnectAPI::Platform::IOS)
-  return UI.important("No App Store version is open for editing, skipping screenshots and videos") unless version
-  # Spaceship counts this as editable, but what was submitted must stay as it is.
-  if version.app_store_state == Spaceship::ConnectAPI::AppStoreVersion::AppStoreState::WAITING_FOR_REVIEW
-    return UI.important("#{version.version_string} is waiting for review, skipping screenshots and videos")
-  end
+  version = editable_version(app_store_app, "screenshots and videos")
+  return unless version
 
   localizations = version.get_app_store_version_localizations
   sync_app_store_screenshots(api_key, localizations)
@@ -206,6 +220,57 @@ def set_still(preview)
   preview.update(attributes: { preview_frame_time_code: still })
 end
 
+# "What's New" lives where fastlane keeps App Store texts, one file per language:
+#   fastlane/metadata/en-US/release_notes.txt
+def local_release_notes
+  files = Dir.glob(File.expand_path("metadata/*/release_notes.txt"))
+  files.to_h { |file| [File.basename(File.dirname(file)), File.read(file, encoding: "UTF-8").strip] }
+       .reject { |_, text| text.empty? }
+end
+
+# Sends the "What's New" texts that changed, and no other App Store text.
+def sync_release_notes
+  notes = local_release_notes
+  return UI.message("No release notes in fastlane/metadata, skipping them") if notes.empty?
+
+  app = app_store_app
+  version = editable_version(app, "release notes")
+  return unless version
+
+  # The texts belong to the version in the project, not to whichever one is open.
+  if version.version_string != marketing_version
+    return UI.important("App Store Connect has #{version.version_string} open, not #{marketing_version}: skipping release notes")
+  end
+
+  live = app.get_live_app_store_version(platform: Spaceship::ConnectAPI::Platform::IOS)
+  return UI.important("The first version of an app has no \"What's New\", skipping release notes") unless live
+
+  live_notes = live.get_app_store_version_localizations.to_h { |page| [page.locale, page.whats_new.to_s.strip] }
+  pages = version.get_app_store_version_localizations.to_h { |page| [page.locale, page] }
+
+  notes.sort.each do |language, text|
+    page = pages[language]
+    if page.nil?
+      UI.important("Skipping release notes for #{language}: add the language in App Store Connect first")
+    elsif text == live_notes[language]
+      UI.important("Skipping release notes for #{language}: still the text of #{live.version_string}, update release_notes.txt")
+    elsif text == page.whats_new.to_s.strip
+      UI.success("Release notes are up to date: #{language}")
+    else
+      page.update(attributes: { whats_new: text })
+      UI.success("Updated the release notes: #{language}")
+    end
+  end
+end
+
+# After an upload the build is already out, so a problem is only a warning.
+def warn_on_failure(what, retry_lane)
+  yield
+rescue StandardError => e
+  UI.error("The build is on TestFlight, but the #{what} failed: #{e.message}")
+  UI.important("Try again with: bundle exec fastlane #{retry_lane}")
+end
+
 desc "Install certificates and profiles; upsert:true creates missing ones, regenerate:true replaces existing ones"
 lane :signing do |options|
   # Options arrive as strings, so "false" would be truthy. Compare explicitly.
@@ -238,7 +303,7 @@ lane :next_build do
   UI.success("Next upload: #{marketing_version} (#{number})")
 end
 
-desc "Archive a Release build and upload it to TestFlight (upload:false stops after export, screenshots:false leaves the App Store images alone)"
+desc "Archive a Release build and upload it to TestFlight (upload:false stops after export, screenshots:false and release_notes:false leave those alone on the App Store)"
 lane :beta do |options|
   UI.user_error!("beta only builds iOS apps") unless app_platforms.include?("ios")
   upload = options[:upload].to_s != "false"
@@ -287,14 +352,11 @@ lane :beta do |options|
     File.write(ENV["GITHUB_OUTPUT"], "version=#{version}\nbuild=#{build_number}\n", mode: "a")
   end
 
-  next if options[:screenshots].to_s == "false"
-
-  # The build is already out, so a problem here is only a warning.
-  begin
-    sync_app_store_images(api_key)
-  rescue StandardError => e
-    UI.error("The build is on TestFlight, but the screenshots or videos failed: #{e.message}")
-    UI.important("Try again with: bundle exec fastlane screenshots")
+  unless options[:screenshots].to_s == "false"
+    warn_on_failure("screenshots or videos", "screenshots") { sync_app_store_images(api_key) }
+  end
+  unless options[:release_notes].to_s == "false"
+    warn_on_failure("release notes", "release_notes") { sync_release_notes }
   end
 end
 
@@ -302,6 +364,12 @@ if app_platforms.include?("ios")
   desc "Make the App Store screenshots and videos match AppStore/, without a new build"
   lane :screenshots do
     sync_app_store_images(asc_key)
+  end
+
+  desc "Send the \"What's New\" texts in fastlane/metadata, without a new build"
+  lane :release_notes do
+    asc_key
+    sync_release_notes
   end
 end
 

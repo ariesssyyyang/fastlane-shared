@@ -1,7 +1,8 @@
 # fastlane-shared
 
 One set of [fastlane](https://fastlane.tools) lanes for my iOS and macOS apps:
-code signing, TestFlight uploads, and App Store screenshots and preview videos.
+code signing, TestFlight uploads, App Store screenshots and preview videos, and the
+"What's New" text.
 
 ## Why
 
@@ -18,7 +19,7 @@ What the lanes take care of:
 - **Certificates are never created by accident.** Apple limits how many an account
   can have, so signing is read-only unless you ask for more.
 - **Build numbers start at 1 for every version**, one above the highest on TestFlight.
-- **A failed screenshot upload does not fail the release.** The build is already out
+- **A failed screenshot or text upload does not fail the release.** The build is already out
   by then, so it is only a warning.
 - **A mistyped option stops the run**, instead of being ignored.
 
@@ -62,8 +63,9 @@ Fork it rather than import it: `main` changes whenever my apps need it to.
 |---|---|
 | `bundle exec fastlane signing` | Install certificates and profiles. `upsert:true` creates missing ones and adds new devices, `regenerate:true` replaces them |
 | `bundle exec fastlane next_build` | Say which build number the next upload gets |
-| `bundle exec fastlane beta` | Build and upload to TestFlight (iOS). `upload:false` stops after the export, `screenshots:false` leaves the App Store images alone |
+| `bundle exec fastlane beta` | Build and upload to TestFlight (iOS). `upload:false` stops after the export, `screenshots:false` and `release_notes:false` leave those alone on the App Store |
 | `bundle exec fastlane screenshots` | Upload only the App Store screenshots and videos |
+| `bundle exec fastlane release_notes` | Upload only the "What's New" text |
 | `bundle exec fastlane register_this_mac` | macOS apps only |
 
 ## App Store screenshots and videos
@@ -81,6 +83,18 @@ AppStore/Previews/en-US/preview-IPHONE_67.mp4    the name must contain the displ
 - A version must be open for editing, not waiting for review, and the language must
   already exist on it. Otherwise they are skipped.
 - Videos must be 15 to 30 seconds. `IPHONE_67` is the 6.9" display, 886 x 1920.
+
+## "What's New"
+
+Write it in `fastlane/metadata/<language>/release_notes.txt` and `beta` sends it after
+the build. No other App Store text is touched.
+
+- The file wins: a text typed into App Store Connect is replaced when it differs.
+- The version open in App Store Connect must be the one in `project.yml`, not waiting
+  for review, and the language must already exist on it. Otherwise it is skipped.
+- A text that is still the one of the live version is skipped with a reminder, so
+  forgetting to write a new one does not publish the old one again.
+- Skipped for the first version of an app, which has no "What's New".
 
 ## Change it
 

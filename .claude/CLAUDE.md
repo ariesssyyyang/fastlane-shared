@@ -1,6 +1,6 @@
 # fastlane-shared
 
-The only copy of the signing, TestFlight and App Store image lanes. Apps import it
+The only copy of the signing, TestFlight, App Store image and release note lanes. Apps import it
 from `main` at run time, so a push here changes every app at once.
 
 - Read `README.md` first; it lists the options, lanes and how to try a change.
